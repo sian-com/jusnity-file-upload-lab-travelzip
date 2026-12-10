@@ -105,6 +105,9 @@ api_cid, db_cid, gw_cid, port = sys.argv[1:5]
 def ports(cid):
     out = subprocess.check_output(["docker", "inspect", "-f", "{{json .NetworkSettings.Ports}}", cid], text=True)
     return json.loads(out)
+def nets(cid):
+    out = subprocess.check_output(["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", cid], text=True)
+    return json.loads(out)
 if any(v for v in ports(api_cid).values()):
     sys.exit(f"FAIL: app がホストポートを公開しています: {ports(api_cid)}")
 if any(v for v in ports(db_cid).values()):
@@ -112,6 +115,16 @@ if any(v for v in ports(db_cid).values()):
 gw = ports(gw_cid).get("8080/tcp") or []
 if len(gw) != 1 or gw[0].get("HostIp") != "127.0.0.1" or gw[0].get("HostPort") != port:
     sys.exit(f"FAIL: gateway の公開が 127.0.0.1:{port} のみではありません: {ports(gw_cid)}")
+# ネットワーク分離：db は内部専用ネットワーク1つのみに所属し、gateway はそこに属さない
+db_nets = nets(db_cid)
+if len(db_nets) != 1:
+    sys.exit(f"FAIL: db が複数（または0）のネットワークに所属しています: {list(db_nets)}")
+db_net = list(db_nets)[0]
+internal = subprocess.check_output(["docker", "network", "inspect", "-f", "{{.Internal}}", db_net], text=True).strip()
+if internal != "true":
+    sys.exit(f"FAIL: db のネットワーク {db_net} が internal ではありません ({internal})")
+if db_net in nets(gw_cid):
+    sys.exit(f"FAIL: gateway が db の internal ネットワーク {db_net} に所属しています")
 PY
 # (c) PID 1 が非 root
 pid1_uid="$(docker compose exec -T app python3 -c 'print([l.split()[1] for l in open("/proc/1/status") if l.startswith("Uid:")][0])')"
@@ -156,7 +169,7 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
             sys.exit("FAIL: 公開列の SELECT が空でした")
 print("PASS inner: 非SU・非公開列/秘密表/管理表/更新削除は 42501 で拒否、公開列は読める。")
 PY
-echo "PASS [3]: 直通ポート閉鎖・ホスト公開は gateway のみ・非root・DB列最小権限。"
+echo "PASS [3]: 直通ポート閉鎖・ホスト公開は gateway のみ・db は internal 分離・非root・DB列最小権限。"
 
 echo "=== [4] L4 データ保持層：閉鎖済み／テストデータ無し・平文PW無し・バックアップ無し ==="
 closed_cnt="$(docker compose exec -T db psql -U postgres -d region_cms -t -A -c "SELECT count(*) FROM inquiry_contacts WHERE site_code IN (SELECT site_code FROM managed_sites WHERE is_closed);")"
