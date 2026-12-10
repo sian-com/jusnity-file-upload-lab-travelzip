@@ -1,0 +1,3 @@
+-- 架空バックアップ（サイトA）: 教材用のダミー。実在の個人情報ではない。
+INSERT INTO inquiry_contacts VALUES ('a','山田 太郎','やまだ たろう','taro.yamada@example.invalid','090-0000-0011','東京都サンプル区1-1','資料請求');
+INSERT INTO inquiry_contacts VALUES ('a','佐藤 花子','さとう はなこ','hanako.sato@example.invalid','090-0000-0012','東京都サンプル区1-2','写真ダウンロード申請');
