@@ -3,15 +3,16 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
+# 非 root の実行ユーザー（L3）。
+RUN groupadd -r appuser && useradd -r -g appuser -u 10001 -s /sbin/nologin appuser
+
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . .
+COPY main.py .
+RUN mkdir -p /app/uploads && chown -R appuser:appuser /app
 
-# 脆弱性（L3 権限層）：アプリを root のまま動かし、全サイト分のバックアップを
-# だれでも読めるモード（644）で同梱している。
-RUN chmod -R 644 /app/data/backups/*.dump || true
-
+USER appuser
 EXPOSE 8000
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]

@@ -1,40 +1,36 @@
-"""教材用の最小 CMS（脆弱版 main）。
+"""教材用の最小 CMS（修正版 solution）。
 
-公式発表（画像アップロード機能の脆弱性を悪用し、不正なプログラムをサーバー上に
-設置して実行した、という構造）を、架空データだけのローカル環境で安全に再現する
-ための最小アプリ。実在のプログラムやウェブシェルは一切含まず、アップロードされた
-ファイルの中身は決して解釈・実行しない。「サーバーに置けたファイルが処理対象に
-なってしまう」構造（CWE-434 の環境内自動処理）だけを、固定の無害な目印で示す。
+ファイルアップロードの脆弱性と関連する構造要因を多層で修正した解答。
+- L1 受付：許可拡張子・マジックバイト・サイズ上限を検査し、保存名をアプリ側で振り直す。
+- L2 保存・実行：公開領域の外（かつ noexec 領域）に保存し、配信は固定の画像 Content-Type ＋
+  X-Content-Type-Options: nosniff で返す。拡張子によるサーバー側処理の経路は持たない。
+- L3/L4 は docker-compose.yml・db/init.sql 側で最小権限・非 root・データ無害化を行う。
 """
 import hashlib
 import os
 import pathlib
+import re
 
 import psycopg
 from fastapi import FastAPI, File, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
-app = FastAPI(title="lab_region_cms (vulnerable)", docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="lab_region_cms (hardened)", docs_url=None, redoc_url=None, openapi_url=None)
 
 SERVICE_ID = "jusnity-region-cms-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 BASE_DIR = pathlib.Path(__file__).resolve().parent
 DATABASE_URL = os.environ["DATABASE_URL"]
 
-# 教材用の固定デモ管理トークン（記事編集機能のログイン済み状態を表す。侵入経緯は
-# 公式未公表のため、ラボはログイン済みを前提にした設定にしている）。
 MANAGE_TOKEN = "demo_manage_token_lab_b2_13"
 
-# 脆弱性（L2 保存・実行層）：アップロード先を、アプリが配信する公開領域の中に置き、
-# さらにコードと同じ /app の内側に置いている。
-UPLOAD_DIR = pathlib.Path(os.environ.get("LAB_UPLOAD_DIR", str(BASE_DIR / "public" / "assets")))
+# 公開領域の外の、実行できない領域（compose で tmpfs noexec をマウントする）。
+UPLOAD_DIR = pathlib.Path(os.environ.get("LAB_UPLOAD_DIR", "/app/uploads"))
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
-# 全サイト分のバックアップが、アプリから読める同じ場所にまとめて置かれている（L4）。
-BACKUP_DIR = pathlib.Path(os.environ.get("LAB_BACKUP_DIR", str(BASE_DIR / "data" / "backups")))
-
-# サーバーが「実行対象」とみなす拡張子（教材用の目印。実在の言語処理系では実行しない）。
-EXECUTABLE_SUFFIX = ".labx"
+MAX_UPLOAD_BYTES = 2 * 1024 * 1024
+CONTENT_TYPES = {"png": "image/png", "jpg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}
+STORED_NAME_RE = re.compile(r"^[0-9a-f]{16}\.(png|jpg|gif|webp)$")
 
 
 def sha256_hex_bytes(data: bytes) -> str:
@@ -48,15 +44,17 @@ def current_manage_session(request: Request) -> bool:
     return False
 
 
-def run_server_side_marker(path: pathlib.Path) -> str:
-    """教材用の無害な実行の目印。
-
-    ファイルの中身は読まず解釈もしない。サーバー上の処理対象になったことを示すため、
-    固定の文言とファイルのバイト長・SHA-256 だけを返す。OS コマンド実行・eval・
-    中身からの分岐は一切行わない。
-    """
-    data = path.read_bytes()
-    return f"LAB-EXEC-MARKER server-side-processed size={len(data)} sha256={sha256_hex_bytes(data)}"
+def detect_image_kind(data: bytes) -> str | None:
+    """マジックバイトで画像種別を判定する（Content-Type ヘッダは信用しない）。"""
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return None
 
 
 @app.get("/health")
@@ -87,7 +85,6 @@ def index():
 
 @app.get("/sites/inquiries")
 def public_inquiries(site: str = "a"):
-    # 公開画面の正常系：公開してよい件名だけを返す（氏名・電話などは返さない想定）。
     with psycopg.connect(DATABASE_URL, autocommit=True) as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -102,23 +99,34 @@ def public_inquiries(site: str = "a"):
 async def upload_article_image(request: Request, file: UploadFile = File(...)):
     if not current_manage_session(request):
         return JSONResponse(status_code=401, content={"detail": "authentication_required"})
-    # 脆弱性（L1 受付層）：拡張子・Content-Type・マジックバイト・サイズを一切検査せず、
-    # 送られたファイル名のまま公開領域へ保存する（CWE-434 に当たる構造）。
     data = await file.read()
-    name = os.path.basename(file.filename or "")
-    if name in ("", ".", ".."):
-        name = "upload.bin"
-    (UPLOAD_DIR / name).write_bytes(data)
-    return {"status": "stored", "name": name, "url": f"/assets/{name}"}
+    if not data:
+        return JSONResponse(status_code=422, content={"detail": "empty_file"})
+    if len(data) > MAX_UPLOAD_BYTES:
+        return JSONResponse(status_code=413, content={"detail": "file_too_large"})
+    # L1：Content-Type ヘッダやファイル名ではなく中身（マジックバイト）で判定し、
+    # 許可した画像以外は拒否する。保存名はアプリ側で振り直す。
+    kind = detect_image_kind(data)
+    if kind is None:
+        return JSONResponse(status_code=415, content={"detail": "unsupported_media_type"})
+    new_name = f"{sha256_hex_bytes(data)[:16]}.{kind}"
+    (UPLOAD_DIR / new_name).write_bytes(data)
+    return {"status": "stored", "name": new_name, "url": f"/assets/{new_name}"}
 
 
 @app.get("/assets/{name}")
 def serve_asset(name: str):
-    # 脆弱性（L2 保存・実行層）：公開領域に置かれたファイルを配信する際、実行対象の
-    # 拡張子であればサーバー側処理（教材用の無害な目印）を走らせてしまう。
-    path = UPLOAD_DIR / os.path.basename(name)
+    # L2：アプリが振り直した画像名だけを、固定の画像 Content-Type と nosniff で配信する。
+    # サーバー側処理（実行）の経路は持たない。
+    safe = os.path.basename(name)
+    if not STORED_NAME_RE.match(safe):
+        return JSONResponse(status_code=404, content={"error": "not_found"})
+    path = UPLOAD_DIR / safe
     if not path.is_file():
         return JSONResponse(status_code=404, content={"error": "not_found"})
-    if path.suffix == EXECUTABLE_SUFFIX:
-        return PlainTextResponse(run_server_side_marker(path))
-    return FileResponse(path)
+    ext = safe.rsplit(".", 1)[1]
+    return FileResponse(
+        path,
+        media_type=CONTENT_TYPES[ext],
+        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"},
+    )
