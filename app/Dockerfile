@@ -9,8 +9,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
-# 脆弱性（L3 権限層）：アプリを root のまま動かし、全サイト分のバックアップを
-# だれでも読めるモード（644）で同梱している。
+# 脆弱性：アプリを root のまま動かす（L3 権限層）。全サイト分のバックアップを
+# だれでも読めるモード（644）でアプリ内に同梱・残存させている（L4 データ保持層）。
 RUN chmod -R 644 /app/data/backups/*.dump || true
 
 EXPOSE 8000
