@@ -1,9 +1,11 @@
 """教材用の最小 CMS（修正版 solution）。
 
 ファイルアップロードの脆弱性と関連する構造要因を多層で修正した解答。
-- L1 受付：許可拡張子・マジックバイト・サイズ上限を検査し、保存名をアプリ側で振り直す。
-- L2 保存・実行：公開領域の外（かつ noexec 領域）に保存し、配信は固定の画像 Content-Type ＋
-  X-Content-Type-Options: nosniff で返す。拡張子によるサーバー側処理の経路は持たない。
+- L1 受付：送られたファイル名の拡張子が許可一覧にあること、中身（マジックバイト）が画像で
+  あること、拡張子と中身が食い違わないこと、サイズ上限を検査し、保存名はアプリ側で振り直す。
+- L2 保存・実行：アプリのコードや公開領域とは別の、実行できない領域（noexec）に保存し、
+  配信は固定の画像 Content-Type ＋ X-Content-Type-Options: nosniff で返す。拡張子による
+  サーバー側処理の経路は持たない。
 - L3/L4 は docker-compose.yml・db/init.sql 側で最小権限・非 root・データ無害化を行う。
 """
 import hashlib
@@ -24,11 +26,14 @@ DATABASE_URL = os.environ["DATABASE_URL"]
 
 MANAGE_TOKEN = "demo_manage_token_lab_b2_13"
 
-# 公開領域の外の、実行できない領域（compose で tmpfs noexec をマウントする）。
-UPLOAD_DIR = pathlib.Path(os.environ.get("LAB_UPLOAD_DIR", "/app/uploads"))
+# アプリのコード（/app）や公開領域の外にある、実行できない領域（compose で tmpfs noexec を
+# マウントする）。
+UPLOAD_DIR = pathlib.Path(os.environ.get("LAB_UPLOAD_DIR", "/var/lab-uploads"))
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024
+# 送られたファイル名の拡張子の許可一覧（値は、その拡張子で受け付ける画像の種類）。
+ALLOWED_EXTENSIONS = {"png": "png", "jpg": "jpg", "jpeg": "jpg", "gif": "gif", "webp": "webp"}
 CONTENT_TYPES = {"png": "image/png", "jpg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}
 STORED_NAME_RE = re.compile(r"^[0-9a-f]{16}\.(png|jpg|gif|webp)$")
 
@@ -104,11 +109,18 @@ async def upload_article_image(request: Request, file: UploadFile = File(...)):
         return JSONResponse(status_code=422, content={"detail": "empty_file"})
     if len(data) > MAX_UPLOAD_BYTES:
         return JSONResponse(status_code=413, content={"detail": "file_too_large"})
-    # L1：Content-Type ヘッダやファイル名ではなく中身（マジックバイト）で判定し、
-    # 許可した画像以外は拒否する。保存名はアプリ側で振り直す。
+    # L1：送られたファイル名の拡張子が許可一覧に無ければ拒否する。
+    ext = pathlib.PurePosixPath(os.path.basename(file.filename or "")).suffix.lower().lstrip(".")
+    expected_kind = ALLOWED_EXTENSIONS.get(ext)
+    if expected_kind is None:
+        return JSONResponse(status_code=415, content={"detail": "extension_not_allowed"})
+    # L1：Content-Type ヘッダは信用せず、中身（マジックバイト）で画像かどうかを判定する。
+    # 拡張子と中身が食い違うものも拒否する。保存名は送られた名前を使わずアプリ側で振り直す。
     kind = detect_image_kind(data)
     if kind is None:
         return JSONResponse(status_code=415, content={"detail": "unsupported_media_type"})
+    if kind != expected_kind:
+        return JSONResponse(status_code=415, content={"detail": "extension_content_mismatch"})
     new_name = f"{sha256_hex_bytes(data)[:16]}.{kind}"
     (UPLOAD_DIR / new_name).write_bytes(data)
     return {"status": "stored", "name": new_name, "url": f"/assets/{new_name}"}

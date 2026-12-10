@@ -24,9 +24,9 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    # L2：アップロード先を実行できない領域（noexec）にする。
+    # L2：アップロード先を、コード（/app）の外の実行できない領域（noexec）にする。
     tmpfs:
-      - /app/uploads:mode=1777,noexec,nosuid,nodev,size=16m
+      - /var/lab-uploads:mode=0750,uid=10001,gid=10001,noexec,nosuid,nodev,size=16m
     # L3：バックエンド直通ポートは廃止。ホスト公開は gateway のみ。
     expose:
       - "8000"

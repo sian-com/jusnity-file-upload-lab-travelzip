@@ -4,14 +4,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 # 非 root の実行ユーザー（L3）。
-RUN groupadd -r appuser && useradd -r -g appuser -u 10001 -s /sbin/nologin appuser
+RUN groupadd -r -g 10001 appuser && useradd -r -g appuser -u 10001 -s /sbin/nologin appuser
 
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY main.py .
-RUN mkdir -p /app/uploads && chown -R appuser:appuser /app
+# コード（/app）は root の持ち物のままにし、実行ユーザーからは書き換えられないようにする。
+# 実行ユーザーが書けるのは、コードの外に置いたアップロード先だけ（L2）。
+RUN mkdir -p /var/lab-uploads && chown appuser:appuser /var/lab-uploads && chmod 0750 /var/lab-uploads
 
 USER appuser
 EXPOSE 8000

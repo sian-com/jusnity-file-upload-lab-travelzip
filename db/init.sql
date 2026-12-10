@@ -1,4 +1,4 @@
--- 教材用の架空データベース初期化（solution：最小権限・パスワードハッシュ保管・データ無害化）。
+-- 教材用の架空データベース初期化（solution：最小権限・パスワード用ハッシュ保管・データ無害化）。
 
 -- L3：アプリ接続ロールを非スーパーユーザーにし、必要な権限だけを与える。
 CREATE ROLE cms_app WITH
@@ -52,13 +52,16 @@ CREATE TABLE manage_accounts (
     account_id SERIAL PRIMARY KEY,
     site_code TEXT NOT NULL REFERENCES managed_sites(site_code),
     username TEXT NOT NULL,
-    -- L4：管理アカウントのパスワードは平文ではなく SHA-256 ハッシュで保持。
-    password_sha256 TEXT NOT NULL CHECK (char_length(password_sha256) = 64)
+    -- L4：管理アカウントのパスワードは平文で持たず、ソルト付きのパスワード用ハッシュ（Argon2id）の
+    -- 計算済みの値だけを持つ。SHA-256 などの高速ハッシュ単体はパスワードの保管に使わない。
+    password_hash TEXT NOT NULL CHECK (password_hash LIKE '$argon2id$v=19$%')
 );
 
-INSERT INTO manage_accounts (site_code, username, password_sha256) VALUES
-    ('a', 'lab_admin_a', encode(sha256('LABPLAINPW-alpha-0001'::bytea), 'hex')),
-    ('b', 'lab_admin_b', encode(sha256('LABPLAINPW-bravo-0002'::bytea), 'hex'));
+-- 値は、教材用の架空のデモパスワードからあらかじめ計算した Argon2id（m=19456 KiB, t=2, p=1、
+-- アカウントごとに別の乱数ソルト）。平文はこのファイルにも DB にも置かない。
+INSERT INTO manage_accounts (site_code, username, password_hash) VALUES
+    ('a', 'lab_admin_a', '$argon2id$v=19$m=19456,t=2,p=1$2+n0SgDavH5ZkWNq1RE4DQ$8VNUS92pIBsasotmaJ1bUjZZlLf61S1wp6PJIOq3Ydg'),
+    ('b', 'lab_admin_b', '$argon2id$v=19$m=19456,t=2,p=1$cU4lF1ADCXV3b5oVSOxSAw$SUiziAYMM4zWjSQ/rCRMbVbYYLPxTpGkT+mtl6gW4i4');
 
 -- 内部の秘密値（L3：アプリロールには SELECT 権限を与えない）。
 CREATE TABLE system_admin_secrets (
