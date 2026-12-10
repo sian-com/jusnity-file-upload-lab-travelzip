@@ -26,6 +26,44 @@ if [[ "$ready_ok" -ne 1 ]]; then
   exit 1
 fi
 
+echo "=== [0b] 検査対象の確認（この作業コピーのコンテナ・最新のビルド・DB の初期化） ==="
+# 同じ Compose プロジェクト名の別の作業コピーや、古いビルド・古い DB を検査しないように確かめる。
+PROJECT="$(docker compose config --format json | python3 -c 'import sys,json; print(json.load(sys.stdin)["name"])')"
+cid_of() {
+  docker container ls -q --filter "label=com.docker.compose.project=${PROJECT}" --filter "label=com.docker.compose.service=$1"
+}
+app_cid="$(cid_of app)"
+db_cid="$(cid_of db)"
+gw_cid="$(cid_of gateway)"
+if [[ -z "$app_cid" || -z "$db_cid" || -z "$gw_cid" ]]; then
+  echo "FAIL: プロジェクト ${PROJECT} の app/db/gateway が起動していません（docker compose up -d --build を先に実行）" >&2
+  exit 1
+fi
+python3 - "$PWD" "$PORT" "$app_cid" "$db_cid" "$gw_cid" <<'PY'
+import datetime, json, os, subprocess, sys
+here, port, app, db, gw = sys.argv[1:6]
+def inspect(cid):
+    return json.loads(subprocess.check_output(["docker", "inspect", cid], text=True))[0]
+for cid in (app, db, gw):
+    wd = (inspect(cid)["Config"]["Labels"] or {}).get("com.docker.compose.project.working_dir", "")
+    if os.path.realpath(wd) != os.path.realpath(here):
+        sys.exit(f"FAIL: 起動中のコンテナは別の作業コピー（{wd}）のものです。そちらで docker compose down -v を実行してから、ここで起動し直してください")
+binds = (inspect(gw)["NetworkSettings"]["Ports"] or {}).get("8080/tcp") or []
+if not any(b.get("HostIp") == "127.0.0.1" and b.get("HostPort") == port for b in binds):
+    sys.exit(f"FAIL: 127.0.0.1:{port} はこのプロジェクトの gateway ではありません: {binds}")
+vol = [m for m in inspect(db)["Mounts"] if m.get("Destination") == "/var/lib/postgresql/data"]
+if vol and vol[0].get("Name"):
+    created = subprocess.check_output(["docker", "volume", "inspect", "-f", "{{.CreatedAt}}", vol[0]["Name"]], text=True).strip()
+    created_ts = datetime.datetime.fromisoformat(created.replace("Z", "+00:00")).timestamp()
+    if os.path.getmtime("db/init.sql") > created_ts + 2:
+        sys.exit("FAIL: DB のデータは db/init.sql を変更する前に作られています（init.sql は新しいボリュームにしか適用されません）。"
+                 "docker compose down -v（DB のデータを消します）→ docker compose up -d --build の順にやり直してください")
+PY
+if ! docker compose exec -T app cat /app/main.py | cmp -s - app/main.py; then
+  echo "FAIL: app コンテナの main.py が手元の app/main.py と違います（docker compose up -d --build で作り直してください）" >&2
+  exit 1
+fi
+
 TOKEN="demo_manage_token_lab_b2_13"
 
 echo "=== [1] L1 受付層：非画像ファイルを検査なしで保存できる ==="
