@@ -26,6 +26,44 @@ if [[ "$ready_ok" -ne 1 ]]; then
   exit 1
 fi
 
+echo "=== [0b] 検査対象の確認（この作業コピーのコンテナ・最新のビルド・DB の初期化） ==="
+# 同じ Compose プロジェクト名の別の作業コピーや、古いビルド・古い DB を検査しないように確かめる。
+PROJECT="$(docker compose config --format json | python3 -c 'import sys,json; print(json.load(sys.stdin)["name"])')"
+cid_of() {
+  docker container ls -q --filter "label=com.docker.compose.project=${PROJECT}" --filter "label=com.docker.compose.service=$1"
+}
+api_cid="$(cid_of app)"
+db_cid="$(cid_of db)"
+gw_cid="$(cid_of gateway)"
+if [[ -z "$api_cid" || -z "$db_cid" || -z "$gw_cid" ]]; then
+  echo "FAIL: プロジェクト ${PROJECT} の app/db/gateway が起動していません（docker compose up -d --build を先に実行）" >&2
+  exit 1
+fi
+python3 - "$PWD" "$PORT" "$api_cid" "$db_cid" "$gw_cid" <<'PY'
+import datetime, json, os, subprocess, sys
+here, port, app, db, gw = sys.argv[1:6]
+def inspect(cid):
+    return json.loads(subprocess.check_output(["docker", "inspect", cid], text=True))[0]
+for cid in (app, db, gw):
+    wd = (inspect(cid)["Config"]["Labels"] or {}).get("com.docker.compose.project.working_dir", "")
+    if os.path.realpath(wd) != os.path.realpath(here):
+        sys.exit(f"FAIL: 起動中のコンテナは別の作業コピー（{wd}）のものです。そちらで docker compose down -v を実行してから、ここで起動し直してください")
+binds = (inspect(gw)["NetworkSettings"]["Ports"] or {}).get("8080/tcp") or []
+if not any(b.get("HostIp") == "127.0.0.1" and b.get("HostPort") == port for b in binds):
+    sys.exit(f"FAIL: 127.0.0.1:{port} はこのプロジェクトの gateway ではありません: {binds}")
+vol = [m for m in inspect(db)["Mounts"] if m.get("Destination") == "/var/lib/postgresql/data"]
+if vol and vol[0].get("Name"):
+    created = subprocess.check_output(["docker", "volume", "inspect", "-f", "{{.CreatedAt}}", vol[0]["Name"]], text=True).strip()
+    created_ts = datetime.datetime.fromisoformat(created.replace("Z", "+00:00")).timestamp()
+    if os.path.getmtime("db/init.sql") > created_ts + 2:
+        sys.exit("FAIL: DB のデータは db/init.sql を変更する前に作られています（init.sql は新しいボリュームにしか適用されません）。"
+                 "docker compose down -v（DB のデータを消します）→ docker compose up -d --build の順にやり直してください")
+PY
+if ! docker compose exec -T app cat /app/main.py | cmp -s - app/main.py; then
+  echo "FAIL: app コンテナの main.py が手元の app/main.py と違います（docker compose up -d --build で作り直してください）" >&2
+  exit 1
+fi
+
 TOKEN="demo_manage_token_lab_b2_13"
 
 # 検体を用意する。
@@ -87,6 +125,40 @@ code="$(upload_code "$TMP_DIR/big.png" /dev/null)"
 if ! is_reject "$code"; then
   echo "FAIL: サイズ上限超のファイルが拒否されませんでした (code=${code})" >&2; exit 1
 fi
+# (c3) 受信の段階の上限：ゲートウェイを通らずアプリへ直接送っても、上限を超える本文は読み込まれずに 413 で拒否される
+#      （Content-Length で大きさを名乗る送信と、Content-Length の無い chunked の送信の両方）
+docker compose exec -T app python3 - <<'PY'
+import http.client, sys
+def post(declared):
+    c = http.client.HTTPConnection("127.0.0.1", 8000, timeout=15)
+    c.putrequest("POST", "/manage/articles/image")
+    c.putheader("Authorization", "Bearer demo_manage_token_lab_b2_13")
+    c.putheader("Content-Type", "multipart/form-data; boundary=labbnd")
+    if declared:
+        c.putheader("Content-Length", str(64 * 1024 * 1024))
+        c.endheaders()  # 本文は送らない：上限を超える大きさを名乗っただけで、読む前に拒否されること
+    else:
+        c.putheader("Transfer-Encoding", "chunked")
+        c.endheaders()
+        pre = b'--labbnd\r\nContent-Disposition: form-data; name="file"; filename="big.png"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n\x1a\n'
+        try:
+            c.send(b"%x\r\n%s\r\n" % (len(pre), pre))
+            block = b"\x00" * (256 * 1024)
+            for _ in range(32):  # 8MiB まで送る（上限を超えた時点で打ち切られてよい）
+                c.send(b"%x\r\n%s\r\n" % (len(block), block))
+            c.send(b"0\r\n\r\n")
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+    try:
+        return c.getresponse().status
+    except Exception as e:
+        return f"error: {e}"
+for label, declared in (("content-length", True), ("chunked", False)):
+    st = post(declared)
+    if st != 413:
+        sys.exit(f"FAIL: アプリへ直接送った上限超過の本文（{label}）が受信の段階で 413 になりませんでした: {st}")
+print("PASS inner: アプリ直結でも上限超過の本文は受信の段階で 413（content-length・chunked）。")
+PY
 # (d) 正常系：本物の PNG は受理され、保存名は送った名前（ok.png）と無関係にアプリ側で振り直される
 code="$(upload_code "$TMP_DIR/ok.png" "$TMP_DIR/ok.json")"
 ok_json="$(cat "$TMP_DIR/ok.json" 2>/dev/null || true)"
@@ -98,7 +170,7 @@ if [[ -z "$stored_name" ]]; then
   echo "FAIL: 正常な PNG の保存名が振り直されませんでした: $ok_json" >&2; exit 1
 fi
 stored_url="/assets/${stored_name}"
-echo "PASS [1]: 非画像・偽装画像・画像の中身を持つ .labx・拡張子と中身の食い違い・サイズ超過・未認証を拒否し、正常な PNG のみ名前振り直しで受理した。"
+echo "PASS [1]: 非画像・偽装画像・画像の中身を持つ .labx・拡張子と中身の食い違い・サイズ超過（アプリ直結の受信も）・未認証を拒否し、正常な PNG のみ名前振り直しで受理した。"
 
 echo "=== [2] L2 保存・実行層：サーバー側処理が無く、画像は安全なヘッダで配信される ==="
 # (a) 正常な画像は image/png ＋ nosniff で、送ったものと同じ中身のまま配信され、実行目印を含まない
@@ -163,6 +235,25 @@ finally:
 if executed:
     sys.exit(f"FAIL: アップロード先 {updir} に置いたファイルを実行できました")
 
+# 実行ユーザーが書ける場所が、アップロード先と /tmp（どちらも noexec）だけであること（ルートは読み取り専用）。
+writable = []
+for root, dirs, files in os.walk("/"):
+    dirs[:] = [d for d in dirs if os.path.join(root, d) not in SKIP]
+    if os.access(root, os.W_OK):
+        writable.append(root)
+allowed = [str(updir), "/tmp"]
+extra = [w for w in writable if not any(w == a or w.startswith(a + "/") for a in allowed)]
+if extra:
+    sys.exit(f"FAIL: 実行ユーザーがアップロード先と /tmp 以外にも書けます: {extra[:10]}")
+tmp_opts = None
+with open("/proc/mounts", encoding="utf-8") as fh:
+    for line in fh:
+        parts = line.split()
+        if parts[1] == "/tmp":
+            tmp_opts = parts[3].split(",")
+if not tmp_opts or "noexec" not in tmp_opts:
+    sys.exit(f"FAIL: /tmp が noexec の専用マウントではありません: {tmp_opts}")
+
 # 画像のマジックバイトで始まる .labx を、アップロード先へ直接置く（受付検査を通らずに置かれた想定）。
 probe = updir / f"labprobe-{secrets.token_hex(4)}.labx"
 probe.write_bytes(b"\x89PNG\r\n\x1a\n" + b"lab-probe-not-an-executable\n")
@@ -190,35 +281,38 @@ fi
 if [[ "$probe_code" != "404" ]]; then
   echo "FAIL: アップロード先に置いた ${probe_name} が配信されました (code=${probe_code})" >&2; exit 1
 fi
-echo "PASS [2]: 保存先はコード領域の外の noexec 領域（実行不可を実測）で、そこに置いた .labx も処理・配信されず、画像は image/png＋nosniff で元と同じ中身を配信した。"
+echo "PASS [2]: 保存先はコード領域の外の noexec 領域（実行不可を実測）、実行ユーザーが書けるのはそこと /tmp（noexec）だけ、そこに置いた .labx も処理・配信されず、画像は image/png＋nosniff で元と同じ中身を配信した。"
 
 echo "=== [3] L3 権限・構成層：直通ポート閉鎖・非root・DB最小権限 ==="
-# (a) 直通ポートが閉じている
+# (a) 直通ポート：接続を拒否されること。応答があった場合は、このラボか別のサービスかを分けて扱う
 direct_rc=0
-curl -fsS -m 3 "http://127.0.0.1:${DIRECT_PORT}/ready" >/dev/null 2>&1 || direct_rc=$?
-if [[ "$direct_rc" -eq 0 ]]; then
-  echo "FAIL: 直通ポート ${DIRECT_PORT} がまだ到達可能です" >&2; exit 1
+direct_body="$(curl -sS -m 3 "http://127.0.0.1:${DIRECT_PORT}/ready" 2>/dev/null)" || direct_rc=$?
+if [[ "$direct_rc" -ne 7 ]]; then
+  if echo "$direct_body" | grep -q "jusnity-region-cms-lab"; then
+    echo "FAIL: 直通ポート ${DIRECT_PORT} でこのラボのアプリに届きます" >&2; exit 1
+  fi
+  echo "注意: 直通ポート ${DIRECT_PORT} に、このラボではない何かが応答しました（curl rc=${direct_rc}）。このラボのコンテナがそのポートを公開していないことは (b) で確かめます。"
 fi
-# (b) app・db がホストポートを公開していない。gateway は 127.0.0.1:PORT のみ
-api_cid="$(docker compose ps -q app)"
-db_cid="$(docker compose ps -q db)"
-gw_cid="$(docker compose ps -q gateway)"
-python3 - "$api_cid" "$db_cid" "$gw_cid" "$PORT" <<'PY'
+# (b) ホストへの公開は、プロジェクトの全コンテナを通じて gateway の 127.0.0.1:PORT の1つだけ
+python3 - "$PROJECT" "$api_cid" "$db_cid" "$gw_cid" "$PORT" "$DIRECT_PORT" <<'PY'
 import json, subprocess, sys
-api_cid, db_cid, gw_cid, port = sys.argv[1:5]
-def ports(cid):
-    out = subprocess.check_output(["docker", "inspect", "-f", "{{json .NetworkSettings.Ports}}", cid], text=True)
-    return json.loads(out)
+project, api_cid, db_cid, gw_cid, port, direct_port = sys.argv[1:7]
+def inspect(cid):
+    return json.loads(subprocess.check_output(["docker", "inspect", cid], text=True))[0]
 def nets(cid):
-    out = subprocess.check_output(["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", cid], text=True)
-    return json.loads(out)
-if any(v for v in ports(api_cid).values()):
-    sys.exit(f"FAIL: app がホストポートを公開しています: {ports(api_cid)}")
-if any(v for v in ports(db_cid).values()):
-    sys.exit(f"FAIL: db がホストポートを公開しています: {ports(db_cid)}")
-gw = ports(gw_cid).get("8080/tcp") or []
-if len(gw) != 1 or gw[0].get("HostIp") != "127.0.0.1" or gw[0].get("HostPort") != port:
-    sys.exit(f"FAIL: gateway の公開が 127.0.0.1:{port} のみではありません: {ports(gw_cid)}")
+    return inspect(cid)["NetworkSettings"]["Networks"]
+ids = subprocess.check_output(["docker", "container", "ls", "-a", "-q", "--filter", f"label=com.docker.compose.project={project}"], text=True).split()
+binds = []
+for cid in ids:
+    c = inspect(cid)
+    svc = c["Config"]["Labels"].get("com.docker.compose.service")
+    for cport, bl in (c["NetworkSettings"]["Ports"] or {}).items():
+        for b in bl or []:
+            binds.append((svc, cport, b.get("HostIp"), b.get("HostPort")))
+if binds != [("gateway", "8080/tcp", "127.0.0.1", port)]:
+    sys.exit(f"FAIL: ホストへの公開が gateway の 127.0.0.1:{port} の1つだけではありません: {binds}")
+if any(b[3] == direct_port for b in binds):
+    sys.exit(f"FAIL: 直通ポート {direct_port} がこのプロジェクトから公開されています")
 # ネットワーク分離：db は内部専用ネットワーク1つのみに所属し、gateway はそこに属さない
 db_nets = nets(db_cid)
 if len(db_nets) != 1:
@@ -270,19 +364,51 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
                 pass
             if exc.sqlstate != "42501":
                 sys.exit(f"FAIL: {label} が想定外の SQLSTATE={exc.sqlstate} で失敗しました")
+    # どの表・ビューにも UPDATE/DELETE/TRUNCATE の権限が無く、実際に試しても 42501 で拒否される
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT n.nspname, c.relname, c.relkind, has_table_privilege(c.oid, 'UPDATE'), has_any_column_privilege(c.oid, 'UPDATE'), "
+            "has_table_privilege(c.oid, 'DELETE'), has_table_privilege(c.oid, 'TRUNCATE'), "
+            "(SELECT attname FROM pg_attribute WHERE attrelid = c.oid AND attnum > 0 AND NOT attisdropped ORDER BY attnum LIMIT 1) "
+            "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE c.relkind IN ('r','p','v','f') AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname !~ '^pg_'"
+        )
+        rels = cur.fetchall()
+    if not rels:
+        sys.exit("FAIL: 権限を確かめる表が見つかりません")
+    for ns, rel, kind, p_upd, p_colupd, p_del, p_trunc, firstcol in rels:
+        if p_upd or p_colupd or p_del or p_trunc:
+            sys.exit(f"FAIL: {ns}.{rel} に更新・削除の権限があります (update={p_upd} col_update={p_colupd} delete={p_del} truncate={p_trunc})")
+        stmts = [f'DELETE FROM "{ns}"."{rel}"']
+        if firstcol:
+            stmts.append(f'UPDATE "{ns}"."{rel}" SET "{firstcol}" = "{firstcol}"')
+        for stmt in stmts:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("BEGIN READ WRITE")
+                    cur.execute(stmt)
+                    cur.execute("ROLLBACK")
+                sys.exit(f"FAIL: {stmt} が拒否されませんでした")
+            except psycopg.Error as exc:
+                try:
+                    conn.execute("ROLLBACK")
+                except Exception:
+                    pass
+                if exc.sqlstate != "42501":
+                    sys.exit(f"FAIL: {stmt} が想定外の SQLSTATE={exc.sqlstate} で失敗しました")
     # 正常系：公開列は読める
     with conn.cursor() as cur:
         cur.execute("SELECT inquiry_id, subject FROM inquiry_contacts ORDER BY inquiry_id LIMIT 1")
         if cur.fetchone() is None:
             sys.exit("FAIL: 公開列の SELECT が空でした")
-print("PASS inner: 非SU・非公開列/秘密表/管理表/更新削除は 42501 で拒否、公開列は読める。")
+print("PASS inner: 非SU・非公開列/秘密表/管理表は 42501 で拒否、全表で更新・削除の権限なし（実試行も 42501）、公開列は読める。")
 PY
 # (e) 正常系：公開画面の API が、公開してよい項目（番号と件名）だけを返す
 inq_json="$(curl -sS -m 5 "${BASE_URL}/sites/inquiries?site=a" || true)"
 if ! echo "$inq_json" | python3 -c 'import sys,json; d=json.load(sys.stdin); items=d.get("items") or []; sys.exit(0 if len(items)==2 and all(set(i)=={"inquiry_id","subject"} for i in items) else 1)' 2>/dev/null; then
   echo "FAIL: 公開画面 /sites/inquiries が番号と件名だけの2件を返しません: ${inq_json}" >&2; exit 1
 fi
-echo "PASS [3]: 直通ポート閉鎖・ホスト公開は gateway のみ・db は internal 分離・非root・DB列最小権限・公開画面は正常。"
+echo "PASS [3]: 直通ポート閉鎖・ホスト公開は gateway の1ポートのみ・db は internal 分離・非root・DB列最小権限（全表で更新削除不可）・公開画面は正常。"
 
 echo "=== [4] L4 データ保持層：閉鎖済み／テストデータ無し・平文PW無し・バックアップ無し ==="
 psql_q() {
@@ -312,28 +438,64 @@ if grep -q "LABPLAINPW-" db/init.sql; then
   echo "FAIL: db/init.sql に平文パスワードが残っています" >&2; exit 1
 fi
 # バックアップ（main の既知の中身を含むファイル）が、アプリの実行ユーザーから読める場所に無いこと。
-# 名前や置き場所ではなく、実行ユーザーで実際に読めるファイルの中身で判定する。
+# 名前や置き場所ではなく、実行ユーザーで実際に読めるファイルの中身で判定する。大きさの上限なしでストリーミングで読み、
+# gzip・bzip2・xz・zip は展開して中身も探す。pg_dump の独自形式（先頭が PGDMP）は、それだけでバックアップとみなす。
 bak_count="$(docker compose exec -T app python3 - <<'PY'
-import os, sys
+import bz2, gzip, lzma, os, sys, zipfile, zlib
 NEEDLES = [
     b"taro.yamada@example.invalid", b"hanako.sato@example.invalid", b"ichiro.suzuki@example.invalid",
     b"misaki.ito@example.invalid", b"kenta.watanabe@example.invalid",
 ]
+KEEP = max(len(n) for n in NEEDLES) - 1
 SKIP = ("/proc", "/sys", "/dev")
-hits = []
+def has_needle(read):
+    tail = b""
+    while True:
+        chunk = read(1 << 20)
+        if not chunk:
+            return False
+        buf = tail + chunk
+        if any(n in buf for n in NEEDLES):
+            return True
+        tail = buf[-KEEP:]
+hits, scanned = [], 0
 for root, dirs, files in os.walk("/"):
     dirs[:] = [d for d in dirs if os.path.join(root, d) not in SKIP]
     for name in files:
         p = os.path.join(root, name)
         try:
-            if os.path.islink(p) or not os.path.isfile(p) or os.path.getsize(p) > 2 * 1024 * 1024:
+            if os.path.islink(p) or not os.path.isfile(p):
                 continue
             with open(p, "rb") as fh:
-                data = fh.read()
+                head = fh.read(8)
+                fh.seek(0)
+                hit = head.startswith(b"PGDMP") or has_needle(fh.read)
         except OSError:
             continue
-        if any(n in data for n in NEEDLES):
+        scanned += 1
+        try:
+            if not hit and head.startswith(b"\x1f\x8b"):
+                with gzip.open(p, "rb") as zh:
+                    hit = has_needle(zh.read)
+            elif not hit and head.startswith(b"BZh"):
+                with bz2.open(p, "rb") as zh:
+                    hit = has_needle(zh.read)
+            elif not hit and head.startswith(b"\xfd7zXZ\x00"):
+                with lzma.open(p, "rb") as zh:
+                    hit = has_needle(zh.read)
+            elif not hit and head.startswith(b"PK\x03\x04"):
+                with zipfile.ZipFile(p) as zf:
+                    for info in zf.infolist():
+                        with zf.open(info) as zh:
+                            if has_needle(zh.read):
+                                hit = True
+                                break
+        except (OSError, EOFError, zlib.error, lzma.LZMAError, zipfile.BadZipFile, RuntimeError, ValueError):
+            pass
+        if hit:
             hits.append(p)
+if scanned == 0:
+    sys.exit("FAIL: 実行ユーザーで読めるファイルを1つも検査できませんでした")
 for h in hits[:10]:
     print(f"readable backup-like file: {h}", file=sys.stderr)
 print(len(hits))

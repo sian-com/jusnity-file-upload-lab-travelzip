@@ -24,9 +24,13 @@ services:
     depends_on:
       db:
         condition: service_healthy
-    # L2：アップロード先を、コード（/app）の外の実行できない領域（noexec）にする。
+    # L2：ルートファイルシステムは読み取り専用にし、実行ユーザーが書ける場所を2つの tmpfs に限る。
+    # アップロード先はコード（/app）の外の実行できない領域（noexec）。容量は 16MiB が上限で、満杯なら 507 を返す。
+    # /tmp は multipart の一時ファイル用（これも noexec）。
+    read_only: true
     tmpfs:
       - /var/lab-uploads:mode=0750,uid=10001,gid=10001,noexec,nosuid,nodev,size=16m
+      - /tmp:mode=1777,noexec,nosuid,nodev,size=16m
     # L3：バックエンド直通ポートは廃止。ホスト公開は gateway のみ。
     expose:
       - "8000"

@@ -12,7 +12,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY main.py .
 # コード（/app）は root の持ち物のままにし、実行ユーザーからは書き換えられないようにする。
-# 実行ユーザーが書けるのは、コードの外に置いたアップロード先だけ（L2）。
+# 実行時は docker-compose.yml でルートを読み取り専用にし、書けるのはアップロード先と /tmp（どちらも noexec）だけ（L2）。
 RUN mkdir -p /var/lab-uploads && chown appuser:appuser /var/lab-uploads && chmod 0750 /var/lab-uploads
 
 USER appuser

@@ -6,8 +6,11 @@
 - L2 保存・実行：アプリのコードや公開領域とは別の、実行できない領域（noexec）に保存し、
   配信は固定の画像 Content-Type ＋ X-Content-Type-Options: nosniff で返す。拡張子による
   サーバー側処理の経路は持たない。
+- 受信の上限：本文の大きさを、ファイルを読み込む前の受信の段階で制限する（ゲートウェイを通らない
+  受信にも効く）。保存先の容量が尽きたときは 507 を返す。
 - L3/L4 は docker-compose.yml・db/init.sql 側で最小権限・非 root・データ無害化を行う。
 """
+import errno
 import hashlib
 import os
 import pathlib
@@ -16,6 +19,7 @@ import re
 import psycopg
 from fastapi import FastAPI, File, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 app = FastAPI(title="lab_region_cms (hardened)", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -32,10 +36,59 @@ UPLOAD_DIR = pathlib.Path(os.environ.get("LAB_UPLOAD_DIR", "/var/lab-uploads"))
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024
+# リクエスト本文全体の上限（ファイルの上限＋ multipart の区切り・ヘッダの分）。
+MAX_REQUEST_BYTES = MAX_UPLOAD_BYTES + 64 * 1024
 # 送られたファイル名の拡張子の許可一覧（値は、その拡張子で受け付ける画像の種類）。
 ALLOWED_EXTENSIONS = {"png": "png", "jpg": "jpg", "jpeg": "jpg", "gif": "gif", "webp": "webp"}
 CONTENT_TYPES = {"png": "image/png", "jpg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}
 STORED_NAME_RE = re.compile(r"^[0-9a-f]{16}\.(png|jpg|gif|webp)$")
+
+
+class BodySizeLimit:
+    """受信の段階で本文の大きさを制限する ASGI ミドルウェア。
+
+    Content-Length が上限を超えていれば本文を読まずに 413 を返す。Content-Length の無い（chunked の）
+    送信は、受け取った量を数えて上限を超えた時点で読み込みをやめ、413 を返す。
+    """
+
+    def __init__(self, app, limit: int):
+        self.app = app
+        self.limit = limit
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        length = dict(scope.get("headers") or []).get(b"content-length")
+        if length is not None:
+            if not length.isdigit():
+                await self._reply(send, 400, b'{"detail":"bad_content_length"}')
+                return
+            if int(length) > self.limit:
+                await self._reply(send, 413, b'{"detail":"request_too_large"}')
+                return
+        received = 0
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > self.limit:
+                    raise StarletteHTTPException(status_code=413, detail="request_too_large")
+            return message
+
+        await self.app(scope, limited_receive, send)
+
+    @staticmethod
+    async def _reply(send, status: int, body: bytes):
+        await send({"type": "http.response.start", "status": status,
+                    "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()),
+                                (b"connection", b"close")]})
+        await send({"type": "http.response.body", "body": body})
+
+
+app.add_middleware(BodySizeLimit, limit=MAX_REQUEST_BYTES)
 
 
 def sha256_hex_bytes(data: bytes) -> str:
@@ -104,7 +157,8 @@ def public_inquiries(site: str = "a"):
 async def upload_article_image(request: Request, file: UploadFile = File(...)):
     if not current_manage_session(request):
         return JSONResponse(status_code=401, content={"detail": "authentication_required"})
-    data = await file.read()
+    # 上限＋1バイトまでしか読まない（上限は受信の段階でも BodySizeLimit が守る）。
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
     if not data:
         return JSONResponse(status_code=422, content={"detail": "empty_file"})
     if len(data) > MAX_UPLOAD_BYTES:
@@ -122,7 +176,15 @@ async def upload_article_image(request: Request, file: UploadFile = File(...)):
     if kind != expected_kind:
         return JSONResponse(status_code=415, content={"detail": "extension_content_mismatch"})
     new_name = f"{sha256_hex_bytes(data)[:16]}.{kind}"
-    (UPLOAD_DIR / new_name).write_bytes(data)
+    target = UPLOAD_DIR / new_name
+    try:
+        target.write_bytes(data)
+    except OSError as exc:
+        # 保存先（容量に上限のある tmpfs）が満杯なら、書きかけを消して 507 を返す。
+        target.unlink(missing_ok=True)
+        if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+            return JSONResponse(status_code=507, content={"detail": "storage_full"})
+        raise
     return {"status": "stored", "name": new_name, "url": f"/assets/{new_name}"}
 
 
