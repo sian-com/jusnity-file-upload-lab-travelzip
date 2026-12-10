@@ -56,6 +56,17 @@ code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -F "file=@${TMP_DIR}/ok.png;
 if [[ "$code" != "401" ]]; then
   echo "FAIL: 未認証アップロードが 401 になりませんでした (code=${code})" >&2; exit 1
 fi
+# (c2) サイズ上限：PNG マジックバイト＋詰め物で 2MiB 超のファイルは拒否される
+python3 - "$TMP_DIR" <<'PY'
+import base64, pathlib, sys
+d = pathlib.Path(sys.argv[1])
+png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMCAQAI6k8+AAAAAElFTkSuQmCC")
+(d / "big.png").write_bytes(png + b"\x00" * (2 * 1024 * 1024 + 1))
+PY
+code="$(curl -s -o /dev/null -w '%{http_code}' -m 10 -H "Authorization: Bearer ${TOKEN}" -F "file=@${TMP_DIR}/big.png;type=image/png" "${BASE_URL}/manage/articles/image")"
+if [[ "$code" != "413" && "$code" != "400" && "$code" != "415" && "$code" != "422" ]]; then
+  echo "FAIL: サイズ上限超のファイルが拒否されませんでした (code=${code})" >&2; exit 1
+fi
 # (d) 正常系：本物の PNG は受理され、保存名はアプリ側で振り直される
 ok_json="$(curl -fsS -m 5 -H "Authorization: Bearer ${TOKEN}" -F "file=@${TMP_DIR}/ok.png;type=image/png" "${BASE_URL}/manage/articles/image")"
 stored_url="$(echo "$ok_json" | python3 -c 'import sys,json,re; d=json.load(sys.stdin); n=d.get("name",""); print(d["url"] if d.get("status")=="stored" and re.match(r"^[0-9a-f]{16}\.png$", n) else "")')"
@@ -136,12 +147,16 @@ docker compose exec -T app python3 - <<'PY'
 import os, sys, psycopg
 queries = [
     ("col_full_name", "SELECT full_name FROM inquiry_contacts LIMIT 1"),
+    ("col_kana", "SELECT kana FROM inquiry_contacts LIMIT 1"),
     ("col_email", "SELECT email FROM inquiry_contacts LIMIT 1"),
     ("col_phone", "SELECT phone FROM inquiry_contacts LIMIT 1"),
+    ("col_address", "SELECT address FROM inquiry_contacts LIMIT 1"),
+    ("col_message", "SELECT message FROM inquiry_contacts LIMIT 1"),
     ("secret_table", "SELECT secret_value FROM system_admin_secrets LIMIT 1"),
     ("manage_accounts", "SELECT password_sha256 FROM manage_accounts LIMIT 1"),
     ("delete_inquiry", "DELETE FROM inquiry_contacts WHERE inquiry_id = 1"),
     ("update_inquiry", "UPDATE inquiry_contacts SET subject = 'x' WHERE inquiry_id = 1"),
+    ("delete_sites", "DELETE FROM managed_sites WHERE site_code = 'a'"),
 ]
 with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
     with conn.cursor() as cur:
