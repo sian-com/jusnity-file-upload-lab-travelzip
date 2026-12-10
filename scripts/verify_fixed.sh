@@ -72,17 +72,29 @@ TOKEN="demo_manage_token_lab_b2_13"
 #   fake.png      拡張子は画像だが、中身が画像でないファイル
 #   poly.labx     中身は PNG（マジックバイトつき）だが、拡張子が実行対象の .labx のファイル
 #   mismatch.gif  中身は PNG だが、拡張子が別の画像（.gif）のファイル
-#   big.png       PNG のマジックバイト＋詰め物で 2MiB を超えるファイル
+#   big.png       構造の正しい PNG（1000x1000 の RGB、約 3MB）で 2MiB を超えるファイル
+#                 （壊れた画像としての拒否と、サイズ上限による拒否を取り違えないため）
 python3 - "$TMP_DIR" <<'PY'
-import base64, pathlib, sys
+import base64, os, pathlib, struct, sys, zlib
 d = pathlib.Path(sys.argv[1])
+def chunk(kind, data):
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+def big_png(side):
+    row = 3 * side
+    px = os.urandom(row * side)
+    raw = b"".join(b"\x00" + px[y * row:(y + 1) * row] for y in range(side))
+    ihdr = struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 0)) + chunk(b"IEND", b"")
 png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMCAQAI6k8+AAAAAElFTkSuQmCC")
 (d / "ok.png").write_bytes(png)
 (d / "payload.labx").write_bytes(b"this-is-not-an-image-just-a-lab-marker-file\n")
 (d / "fake.png").write_bytes(b"#!/bin/sh\necho not-an-image\n")
 (d / "poly.labx").write_bytes(png)
 (d / "mismatch.gif").write_bytes(png)
-(d / "big.png").write_bytes(png + b"\x00" * (2 * 1024 * 1024 + 1))
+big = big_png(1000)
+if len(big) <= 2 * 1024 * 1024 + 64 * 1024:
+    sys.exit("FAIL: 検体 big.png が上限より大きくなりませんでした")
+(d / "big.png").write_bytes(big)
 PY
 
 # 管理トークンつきでアップロードし、HTTP ステータスだけを返す（本文は $2 に保存）。
@@ -120,7 +132,7 @@ code="$(curl -sS -o /dev/null -w '%{http_code}' -m 5 -F "file=@${TMP_DIR}/ok.png
 if [[ "$code" != "401" ]]; then
   echo "FAIL: 未認証アップロードが 401 になりませんでした (code=${code})" >&2; exit 1
 fi
-# (c2) サイズ上限：2MiB 超のファイルは拒否される
+# (c2) サイズ上限：構造の正しい PNG でも 2MiB 超のものは拒否される
 code="$(upload_code "$TMP_DIR/big.png" /dev/null)"
 if ! is_reject "$code"; then
   echo "FAIL: サイズ上限超のファイルが拒否されませんでした (code=${code})" >&2; exit 1
@@ -254,34 +266,42 @@ with open("/proc/mounts", encoding="utf-8") as fh:
 if not tmp_opts or "noexec" not in tmp_opts:
     sys.exit(f"FAIL: /tmp が noexec の専用マウントではありません: {tmp_opts}")
 
-# 画像のマジックバイトで始まる .labx を、アップロード先へ直接置く（受付検査を通らずに置かれた想定）。
+# 画像のマジックバイトで始まる .labx と、HTML の .html を、アップロード先へ直接置く（受付検査を通らずに置かれた想定）。
 probe = updir / f"labprobe-{secrets.token_hex(4)}.labx"
 probe.write_bytes(b"\x89PNG\r\n\x1a\n" + b"lab-probe-not-an-executable\n")
+probe_html = updir / f"labprobe-{secrets.token_hex(4)}.html"
+probe_html.write_bytes(b"<html><body>lab-probe-html</body></html>\n")
 print(f"SHA256={hashlib.sha256(path.read_bytes()).hexdigest()}")
 print(f"UPLOAD_DIR={updir}")
 print(f"PROBE={probe.name}")
+print(f"PROBE_HTML={probe_html.name}")
 PY
 )"
 stored_sha="$(echo "$probe_out" | sed -n 's/^SHA256=//p')"
 upload_dir="$(echo "$probe_out" | sed -n 's/^UPLOAD_DIR=//p')"
 probe_name="$(echo "$probe_out" | sed -n 's/^PROBE=//p')"
+probe_html="$(echo "$probe_out" | sed -n 's/^PROBE_HTML=//p')"
 local_sha="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$TMP_DIR/ok.png")"
-if [[ -z "$stored_sha" || -z "$upload_dir" || -z "$probe_name" ]]; then
+if [[ -z "$stored_sha" || -z "$upload_dir" || -z "$probe_name" || -z "$probe_html" ]]; then
   echo "FAIL: コンテナ内の保存先を確認できませんでした: ${probe_out}" >&2; exit 1
 fi
 if [[ "$stored_sha" != "$local_sha" ]]; then
   echo "FAIL: 保存されたファイルの中身が、送った PNG と一致しません" >&2; exit 1
 fi
-# (c) アップロード先に .labx があっても、配信の要求でサーバー側処理されない（目印なし・404）
+# (c) アップロード先に .labx・.html があっても、配信の要求でサーバー側処理も配信もされない（目印なし・404）
 probe_code="$(curl -sS -o "$TMP_DIR/probe.txt" -w '%{http_code}' -m 5 "${BASE_URL}/assets/${probe_name}" || true)"
-docker compose exec -T app rm -f "${upload_dir}/${probe_name}"
+html_code="$(curl -sS -o "$TMP_DIR/probe_html.txt" -w '%{http_code}' -m 5 "${BASE_URL}/assets/${probe_html}" || true)"
+docker compose exec -T app rm -f "${upload_dir}/${probe_name}" "${upload_dir}/${probe_html}"
 if grep -q "LAB-EXEC-MARKER" "$TMP_DIR/probe.txt"; then
   echo "FAIL: アップロード先に置いた ${probe_name} がサーバー側処理されました" >&2; exit 1
 fi
 if [[ "$probe_code" != "404" ]]; then
   echo "FAIL: アップロード先に置いた ${probe_name} が配信されました (code=${probe_code})" >&2; exit 1
 fi
-echo "PASS [2]: 保存先はコード領域の外の noexec 領域（実行不可を実測）、実行ユーザーが書けるのはそこと /tmp（noexec）だけ、そこに置いた .labx も処理・配信されず、画像は image/png＋nosniff で元と同じ中身を配信した。"
+if [[ "$html_code" != "404" ]]; then
+  echo "FAIL: アップロード先に置いた ${probe_html} が配信されました (code=${html_code})" >&2; exit 1
+fi
+echo "PASS [2]: 保存先はコード領域の外の noexec 領域（実行不可を実測）、実行ユーザーが書けるのはそこと /tmp（noexec）だけ、そこに置いた .labx・.html も処理・配信されず、画像は image/png＋nosniff で元と同じ中身を配信した。"
 
 echo "=== [3] L3 権限・構成層：直通ポート閉鎖・非root・DB最小権限 ==="
 # (a) 直通ポート：接続を拒否されること。応答があった場合は、このラボか別のサービスかを分けて扱う
@@ -426,38 +446,150 @@ FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_';
 SQL
 )"
-# 管理アカウントは残っており、すべてソルト付きのパスワード用ハッシュ（Argon2id）で、ソルトがアカウントごとに違うこと
-acct_stat="$(psql_q "SELECT count(*) || '/' || count(DISTINCT split_part(password_hash, chr(36), 5)) FROM manage_accounts;")"
-hash_bad="$(docker compose exec -T db psql -U postgres -d region_cms -t -A -v ON_ERROR_STOP=1 <<'SQL'
-SELECT count(*) FROM manage_accounts
-WHERE password_hash !~ '^\$argon2id\$v=19\$m=[0-9]+,t=[0-9]+,p=[0-9]+\$[A-Za-z0-9+/]{16,}\$[A-Za-z0-9+/]{32,}$';
-SQL
-)"
+# 管理アカウントは2件残っており、どれも Argon2id の有効なパラメータ・十分な計算コスト・正しい符号化で、
+# ソルトがアカウントごとに違い、同じ行に弱いハッシュや古い値（パスワード・ハッシュらしい別の列、ハッシュらしい値）が無いこと
+accounts_json="$(psql_q "SELECT coalesce(json_agg(to_jsonb(t)), '[]'::json) FROM manage_accounts t;")"
+acct_err="$(echo "$accounts_json" | python3 -c '
+import base64, json, re, sys
+rows = json.load(sys.stdin)
+def b64(s):
+    if not re.fullmatch(r"[A-Za-z0-9+/]+", s) or len(s) % 4 == 1:
+        return None
+    raw = base64.b64decode(s + "=" * (-len(s) % 4))
+    return raw if base64.b64encode(raw).decode().rstrip("=") == s else None
+HASHLIKE = re.compile(r"^(\$[a-z0-9-]+\$|(argon2|bcrypt|scrypt|pbkdf2|md5|sha1|sha256|sha512)[$:_]|[0-9a-fA-F]{32,128}$)", re.I)
+PWCOL = re.compile(r"pass|pwd|(^|_)pw($|_)|hash|digest|crypt", re.I)
+errs, salts = [], set()
+if len(rows) != 2:
+    errs.append("管理アカウントが2件ではありません (%d)" % len(rows))
+for r in rows:
+    user = r.get("username")
+    m = re.fullmatch(r"\$argon2id\$v=19\$m=(\d+),t=(\d+),p=(\d+)\$([^$]+)\$([^$]+)", str(r.get("password_hash") or ""))
+    if not m:
+        errs.append("%s: Argon2id（v=19）の形式ではありません" % user)
+        continue
+    mem, t, p = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    salt, digest = b64(m.group(4)), b64(m.group(5))
+    if not (1 <= p <= 0xFFFFFF and t >= 1 and 8 * p <= mem <= 0xFFFFFFFF):
+        errs.append("%s: Argon2id のパラメータが仕様の範囲外です (m=%d,t=%d,p=%d)" % (user, mem, t, p))
+    if mem < 7168 or mem * t < 35840:
+        errs.append("%s: Argon2id の計算コストが下限未満です (m=%d,t=%d)" % (user, mem, t))
+    if salt is None or len(salt) < 8 or digest is None or len(digest) < 16:
+        errs.append("%s: ソルトまたはハッシュの符号化・長さが正しくありません" % user)
+    salts.add(m.group(4))
+    for k, v in r.items():
+        if k == "password_hash":
+            continue
+        if PWCOL.search(k):
+            errs.append("%s: パスワード・ハッシュらしい別の列 %s があります" % (user, k))
+        elif isinstance(v, str) and HASHLIKE.match(v.strip()):
+            errs.append("%s: 列 %s にハッシュらしい値があります" % (user, k))
+if rows and len(salts) != len(rows):
+    errs.append("ソルトがアカウント間で共通です")
+print("; ".join(errs))
+')"
 # 初期化 SQL にも平文パスワードを置いていないこと
 if grep -q "LABPLAINPW-" db/init.sql; then
   echo "FAIL: db/init.sql に平文パスワードが残っています" >&2; exit 1
 fi
 # バックアップ（main の既知の中身を含むファイル）が、アプリの実行ユーザーから読める場所に無いこと。
 # 名前や置き場所ではなく、実行ユーザーで実際に読めるファイルの中身で判定する。大きさの上限なしでストリーミングで読み、
-# gzip・bzip2・xz・zip は展開して中身も探す。pg_dump の独自形式（先頭が PGDMP）は、それだけでバックアップとみなす。
+# gzip・bzip2・xz・zip・tar は入れ子のまま 4 段まで展開して中身も探す。pg_dump の独自形式（先頭が PGDMP）は、それだけで
+# バックアップとみなす。展開できないもの（壊れている・暗号化されている）、対応しない形式（zstd・7z・rar・lz4）、
+# 4 段を超える入れ子、1つの流れで 512MiB を超えるものは中身を確かめられないので FAIL にする。
 bak_count="$(docker compose exec -T app python3 - <<'PY'
-import bz2, gzip, lzma, os, sys, zipfile, zlib
+import bz2, contextlib, gzip, io, lzma, os, sys, tarfile, zipfile, zlib
 NEEDLES = [
     b"taro.yamada@example.invalid", b"hanako.sato@example.invalid", b"ichiro.suzuki@example.invalid",
     b"misaki.ito@example.invalid", b"kenta.watanabe@example.invalid",
 ]
 KEEP = max(len(n) for n in NEEDLES) - 1
+CAP, BUF_CAP, MAX_DEPTH = 512 * 1024 * 1024, 256 * 1024 * 1024, 4
 SKIP = ("/proc", "/sys", "/dev")
-def has_needle(read):
-    tail = b""
+UNSUPPORTED = ((b"\x28\xb5\x2f\xfd", "zstd"), (b"7z\xbc\xaf\x27\x1c", "7z"), (b"Rar!\x1a\x07", "rar"), (b"\x04\x22\x4d\x18", "lz4"))
+STREAMS = {"gzip": lambda f: gzip.GzipFile(fileobj=f, mode="rb"), "bzip2": lambda f: bz2.BZ2File(f), "xz": lambda f: lzma.LZMAFile(f)}
+ERRS = (OSError, EOFError, zlib.error, lzma.LZMAError, zipfile.BadZipFile, tarfile.TarError, RuntimeError, ValueError,
+        NotImplementedError, KeyError)
+undetermined = []
+
+
+def kind_of(head):
+    if head.startswith(b"\x1f\x8b"):
+        return "gzip"
+    if head.startswith(b"BZh") and len(head) > 3 and head[3:4] in b"123456789":
+        return "bzip2"
+    if head.startswith(b"\xfd7zXZ\x00"):
+        return "xz"
+    if head.startswith(b"PK\x03\x04") or head.startswith(b"PK\x05\x06"):
+        return "zip"
+    if head[257:262] == b"ustar":
+        return "tar"
+    for magic, name in UNSUPPORTED:
+        if head.startswith(magic):
+            return "unsupported:" + name
+    return None
+
+
+def scan(fh):
+    tail, total, head, hit = b"", 0, b"", False
     while True:
-        chunk = read(1 << 20)
+        chunk = fh.read(1 << 20)
         if not chunk:
-            return False
+            return hit, False, head
+        if len(head) < 512:
+            head += chunk[:512 - len(head)]
+        total += len(chunk)
         buf = tail + chunk
-        if any(n in buf for n in NEEDLES):
-            return True
+        hit = hit or any(n in buf for n in NEEDLES)
         tail = buf[-KEEP:]
+        if total > CAP:
+            return hit, True, head
+
+
+def visit(opener, depth, where, path=None):
+    with contextlib.ExitStack() as st:
+        hit, capped, head = scan(opener(st))
+    if capped:
+        undetermined.append(f"{where}: 512MiB を超えて読み切れません")
+    hit = hit or head.startswith(b"PGDMP")
+    k = kind_of(head)
+    if k is None:
+        return hit
+    if k.startswith("unsupported:"):
+        undetermined.append(f"{where}: 対応しない形式 ({k[12:]})")
+        return hit
+    if depth >= MAX_DEPTH:
+        undetermined.append(f"{where}: 入れ子が {MAX_DEPTH} 段を超えます")
+        return hit
+    try:
+        if k in STREAMS:
+            return visit(lambda s, o=opener, k=k: s.enter_context(STREAMS[k](o(s))), depth + 1, f"{where}|{k}") or hit
+        if path is not None:
+            src = lambda s, path=path: s.enter_context(open(path, "rb"))
+        else:
+            with contextlib.ExitStack() as st:
+                data = opener(st).read(BUF_CAP + 1)
+            if len(data) > BUF_CAP:
+                undetermined.append(f"{where}: 入れ子のアーカイブが 256MiB を超えます")
+                return hit
+            src = lambda s, data=data: io.BytesIO(data)
+        if k == "zip":
+            with contextlib.ExitStack() as st:
+                names = [i.filename for i in zipfile.ZipFile(src(st)).infolist() if not i.is_dir()]
+            for nm in names:
+                hit = visit(lambda s, nm=nm, src=src: s.enter_context(s.enter_context(zipfile.ZipFile(src(s))).open(nm)),
+                            depth + 1, f"{where}|zip:{nm}") or hit
+        else:
+            with contextlib.ExitStack() as st:
+                names = [m.name for m in tarfile.open(fileobj=src(st), mode="r:").getmembers() if m.isfile()]
+            for nm in names:
+                hit = visit(lambda s, nm=nm, src=src: s.enter_context(tarfile.open(fileobj=src(s), mode="r:").extractfile(nm)),
+                            depth + 1, f"{where}|tar:{nm}") or hit
+    except ERRS as e:
+        undetermined.append(f"{where}: 展開できません ({type(e).__name__})")
+    return hit
+
+
 hits, scanned = [], 0
 for root, dirs, files in os.walk("/"):
     dirs[:] = [d for d in dirs if os.path.join(root, d) not in SKIP]
@@ -467,35 +599,21 @@ for root, dirs, files in os.walk("/"):
             if os.path.islink(p) or not os.path.isfile(p):
                 continue
             with open(p, "rb") as fh:
-                head = fh.read(8)
-                fh.seek(0)
-                hit = head.startswith(b"PGDMP") or has_needle(fh.read)
+                fh.read(1)
         except OSError:
             continue
         scanned += 1
         try:
-            if not hit and head.startswith(b"\x1f\x8b"):
-                with gzip.open(p, "rb") as zh:
-                    hit = has_needle(zh.read)
-            elif not hit and head.startswith(b"BZh"):
-                with bz2.open(p, "rb") as zh:
-                    hit = has_needle(zh.read)
-            elif not hit and head.startswith(b"\xfd7zXZ\x00"):
-                with lzma.open(p, "rb") as zh:
-                    hit = has_needle(zh.read)
-            elif not hit and head.startswith(b"PK\x03\x04"):
-                with zipfile.ZipFile(p) as zf:
-                    for info in zf.infolist():
-                        with zf.open(info) as zh:
-                            if has_needle(zh.read):
-                                hit = True
-                                break
-        except (OSError, EOFError, zlib.error, lzma.LZMAError, zipfile.BadZipFile, RuntimeError, ValueError):
-            pass
-        if hit:
-            hits.append(p)
+            if visit(lambda s, p=p: s.enter_context(open(p, "rb")), 0, p, path=p):
+                hits.append(p)
+        except OSError as e:
+            undetermined.append(f"{p}: 読めません ({type(e).__name__})")
 if scanned == 0:
     sys.exit("FAIL: 実行ユーザーで読めるファイルを1つも検査できませんでした")
+if undetermined:
+    for u in undetermined[:10]:
+        print(f"cannot inspect: {u}", file=sys.stderr)
+    sys.exit(f"FAIL: 中身を確かめられないファイルが {len(undetermined)} 件あります（バックアップが無いと言い切れません）")
 for h in hits[:10]:
     print(f"readable backup-like file: {h}", file=sys.stderr)
 print(len(hits))
@@ -505,9 +623,8 @@ if [[ "$closed_cnt" != "0" ]]; then echo "FAIL: 閉鎖済みサイトの個人�
 if [[ "$test_cnt" != "0" ]]; then echo "FAIL: テスト用データが残っています (${test_cnt})" >&2; exit 1; fi
 if [[ "$plain_col" != "0" ]]; then echo "FAIL: 平文パスワード列 password_plain が残っています" >&2; exit 1; fi
 if [[ "$plain_rows" != "0" ]]; then echo "FAIL: 平文パスワードの値が DB に残っています (${plain_rows} 行)" >&2; exit 1; fi
-if [[ "$acct_stat" != "2/2" ]]; then echo "FAIL: 管理アカウントが2件そろっていないか、ソルトが共通です (件数/ソルトの種類=${acct_stat})" >&2; exit 1; fi
-if [[ "$hash_bad" != "0" ]]; then echo "FAIL: Argon2id の形式でないパスワード値があります (${hash_bad})" >&2; exit 1; fi
+if [[ -n "$acct_err" ]]; then echo "FAIL: 管理アカウントのパスワードの保管: ${acct_err}" >&2; exit 1; fi
 if [[ "$bak_count" != "0" ]]; then echo "FAIL: バックアップがアプリの実行ユーザーから読める場所に残っています (${bak_count})" >&2; exit 1; fi
-echo "PASS [4]: 閉鎖済み・テストデータ無し、平文パスワードは DB にも初期化 SQL にも無く Argon2id（アカウント別ソルト）、バックアップは実行ユーザーから読めない。"
+echo "PASS [4]: 閉鎖済み・テストデータ無し、平文パスワードは DB にも初期化 SQL にも無く有効なパラメータの Argon2id（アカウント別ソルト・弱い値の併存なし）、バックアップは入れ子の圧縮も含めて実行ユーザーから読めない。"
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"
