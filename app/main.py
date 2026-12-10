@@ -51,8 +51,8 @@ def current_manage_session(request: Request) -> bool:
 def run_server_side_marker(path: pathlib.Path) -> str:
     """教材用の無害な実行の目印。
 
-    ファイルの中身は読まず解釈もしない。サーバー上の処理対象になったことを示すため、
-    固定の文言とファイルのバイト長・SHA-256 だけを返す。OS コマンド実行・eval・
+    ファイルの中身は解釈しない（バイト長と SHA-256 を計算するためだけに読む）。サーバー上の
+    処理対象になったことを示すため、固定の文言とファイルのバイト長・SHA-256 だけを返す。OS コマンド実行・eval・
     中身からの分岐は一切行わない。
     """
     data = path.read_bytes()

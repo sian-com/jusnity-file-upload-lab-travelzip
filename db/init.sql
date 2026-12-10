@@ -49,6 +49,7 @@ CREATE TABLE manage_accounts (
     site_code TEXT NOT NULL REFERENCES managed_sites(site_code),
     username TEXT NOT NULL,
     -- 脆弱性（L4 データ保持層）：管理画面のアカウント情報をパスワード平文のまま保持。
+    -- 教材用に創作した設定（題材にした公式発表は、アカウント情報の中身や保管の形を公表していない）。
     password_plain TEXT NOT NULL
 );
 

@@ -31,10 +31,15 @@ TOKEN="demo_manage_token_lab_b2_13"
 echo "=== [1] L1 受付層：非画像ファイルを検査なしで保存できる ==="
 # 画像ではない教材用ファイル（サーバー側処理の目印拡張子 .labx）を、画像として送る。
 printf 'this-is-not-an-image-just-a-lab-marker-file\n' > "$TMP_DIR/payload.labx"
-up_json="$(curl -fsS -m 5 -H "Authorization: Bearer ${TOKEN}" \
-  -F "file=@${TMP_DIR}/payload.labx;type=image/png" "${BASE_URL}/manage/articles/image")"
-echo "upload response: $up_json"
-stored_name="$(echo "$up_json" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d["name"] if d.get("status")=="stored" else "")')"
+up_code="$(curl -sS -m 5 -o "$TMP_DIR/up.json" -w '%{http_code}' -H "Authorization: Bearer ${TOKEN}" \
+  -F "file=@${TMP_DIR}/payload.labx;type=image/png" "${BASE_URL}/manage/articles/image" || true)"
+up_json="$(cat "$TMP_DIR/up.json" 2>/dev/null || true)"
+echo "upload response (HTTP ${up_code}): $up_json"
+if [[ "$up_code" != "200" ]]; then
+  echo "FAIL: 非画像ファイルのアップロードが受理されませんでした (HTTP ${up_code})" >&2
+  exit 1
+fi
+stored_name="$(echo "$up_json" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d["name"] if d.get("status")=="stored" else "")' 2>/dev/null || true)"
 if [[ "$stored_name" != "payload.labx" ]]; then
   echo "FAIL: 非画像ファイルがファイル名そのままで保存されませんでした" >&2
   exit 1
@@ -42,8 +47,9 @@ fi
 echo "REPRODUCED L1: 拡張子・中身を検査せず payload.labx を公開領域へ保存した。"
 
 echo "=== [2] L2 保存・実行層：保存したファイルが配信時にサーバー側処理される ==="
-exec_body="$(curl -fsS -m 5 "${BASE_URL}/assets/payload.labx")"
-echo "serve response: $exec_body"
+exec_code="$(curl -sS -m 5 -o "$TMP_DIR/exec.txt" -w '%{http_code}' "${BASE_URL}/assets/payload.labx" || true)"
+exec_body="$(cat "$TMP_DIR/exec.txt" 2>/dev/null || true)"
+echo "serve response (HTTP ${exec_code}): $exec_body"
 if ! echo "$exec_body" | grep -q "LAB-EXEC-MARKER"; then
   echo "FAIL: 保存ファイルがサーバー側処理されませんでした（目印なし）" >&2
   exit 1
